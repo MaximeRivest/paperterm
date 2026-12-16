@@ -51,7 +51,46 @@ cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
 The device uses glibc 2.39. The staged app is written to `dist/paperterm/` and
-can be installed locally with `remagic install ./dist/paperterm`.
+can be installed locally with `remagic install ./dist/paperterm` (or copied
+directly to `/home/root/xovi/exthome/appload/paperterm/` when using Vellum).
+
+## Fast Monochrome & Direct Takeover Mode
+
+PaperTerm defaults to strict 1-bit monochrome (`0x0000` / `0xFFFF`, `NO_COLOR=1`)
+with disjoint dirty-rectangle updates, shadow cell diffing, PTY burst coalescing,
+and non-flashing OSK taps for responsive terminal editors (`vim`, `neovim`, `nano`).
+
+For maximum responsiveness (bypassing `xochitl` / `qtfb` compositing completely),
+PaperTerm also includes a zero-SDK direct `libqsgepaper.so` / `quill` takeover
+backend with per-update hardware waveform control and raw `evdev` input (Type
+Folio / USB keyboards, touch, pen, and power button):
+
+```sh
+# Test takeover mode directly over SSH (stops xochitl, always restores it on exit):
+/home/root/xovi/exthome/appload/paperterm/paperterm-takeover.sh
+
+# Or build an AppLoad bundle that launches takeover mode directly:
+./make-bundle.sh --takeover
+```
+
+Exit takeover mode via `exit` / `Ctrl+D`, `Ctrl+Shift+Q`, **5-finger tap**, or
+the **power button**. Trigger an instant full refresh with `Ctrl+Shift+L`, `F5`,
+or the OSK `rfsh` key.
+
+### Environment Knobs
+
+Optional overrides can be set in `external.manifest.json` or (in takeover mode)
+`/home/root/xovi/exthome/appload/paperterm/paperterm.env`:
+
+- `PAPERTERM_REFRESH_MODE=ufast|fast` (`qtfb` mode; default `ufast`)
+- `PAPERTERM_FAST_MODE` / `PAPERTERM_CLEAN_MODE` / `PAPERTERM_FULL_MODE` (direct waveform modes; defaults `2` / `4` / `4` on OS 3.28+, `0` / `3` / `4` on OS 3.26–3.27)
+- `PAPERTERM_DEGHOST_MS` (direct mode idle clean pass delay; default `1200`, `0` disables)
+- `PAPERTERM_COLOR=0|1` (default `0`, strict 1-bit B&W)
+- `PAPERTERM_CURSOR=block|underline|bar` (default `block`)
+- `PAPERTERM_OSK=1|0` (default `1`; set `0` with a physical keyboard)
+- `PAPERTERM_OSK_FLASH=0|1` (default `0`)
+- `PAPERTERM_COALESCE_MS` (default `4`) / `PAPERTERM_MIN_FRAME_MS` (default `25` direct / `50` `qtfb`)
+- `PAPERTERM_FONT=12x24|16x32|32x64` (default `16x32`)
 
 ---
 

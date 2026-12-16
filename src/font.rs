@@ -11,6 +11,7 @@ pub struct Psf2Font {
     charsize: usize,
     bytes_per_row: usize,
     glyphs: &'static [u8],
+    ascii: [usize; 128],
     map: HashMap<char, usize>,
     fallback: usize,
 }
@@ -76,20 +77,37 @@ impl Psf2Font {
         }
 
         let fallback = *map.get(&'?').unwrap_or(&0);
+        let space = *map.get(&' ').unwrap_or(&fallback);
+        let mut ascii = [fallback; 128];
+        for (b, slot) in ascii.iter_mut().enumerate() {
+            if b < 0x20 || b == 0x7F {
+                // Control chars (notably '\t' stored by alacritty_terminal at
+                // 8-column tab stops and '\0') must render blank, never '?'.
+                *slot = space;
+            } else if let Some(&idx) = map.get(&(b as u8 as char)) {
+                *slot = idx;
+            }
+        }
         Ok(Self {
             width,
             height,
             charsize,
             bytes_per_row,
             glyphs: &data[headersize..bitmaps_end],
+            ascii,
             map,
             fallback,
         })
     }
 
     /// Glyph bitmap: `height` rows of `bytes_per_row` bytes, MSB = leftmost.
+    #[inline]
     pub fn glyph(&self, c: char) -> &[u8] {
-        let idx = *self.map.get(&c).unwrap_or(&self.fallback);
+        let idx = if (c as u32) < 128 {
+            self.ascii[c as usize]
+        } else {
+            *self.map.get(&c).unwrap_or(&self.fallback)
+        };
         &self.glyphs[idx * self.charsize..(idx + 1) * self.charsize]
     }
 
@@ -104,5 +122,22 @@ fn utf8_len(first: u8) -> usize {
         0xC0..=0xDF => 2,
         0xE0..=0xEF => 3,
         _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FONT_16X32: &[u8] = include_bytes!("../fonts/spleen-16x32.psfu");
+
+    #[test]
+    fn tabs_and_control_chars_render_as_space_not_question_mark() {
+        let font = Psf2Font::parse(FONT_16X32).unwrap();
+        let space = font.glyph(' ');
+        let qmark = font.glyph('?');
+        assert_ne!(space, qmark);
+        assert_eq!(font.glyph('\t'), space);
+        assert_eq!(font.glyph('\0'), space);
     }
 }

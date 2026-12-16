@@ -22,7 +22,9 @@ pub enum KeyAction {
     End,
     PgUp,
     PgDn,
+    Insert,
     Delete,
+    F(u8),
 }
 
 /// Encode a key action (with modifier state) into the bytes to write to the
@@ -81,7 +83,26 @@ pub fn encode(action: KeyAction, ctrl: bool, alt: bool, mode: TermMode) -> Vec<u
         KeyAction::End => out.extend_from_slice(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }),
         KeyAction::PgUp => out.extend_from_slice(b"\x1b[5~"),
         KeyAction::PgDn => out.extend_from_slice(b"\x1b[6~"),
+        KeyAction::Insert => out.extend_from_slice(b"\x1b[2~"),
         KeyAction::Delete => out.extend_from_slice(b"\x1b[3~"),
+        KeyAction::F(n) => {
+            let seq: &[u8] = match n {
+                1 => b"\x1bOP",
+                2 => b"\x1bOQ",
+                3 => b"\x1bOR",
+                4 => b"\x1bOS",
+                5 => b"\x1b[15~",
+                6 => b"\x1b[17~",
+                7 => b"\x1b[18~",
+                8 => b"\x1b[19~",
+                9 => b"\x1b[20~",
+                10 => b"\x1b[21~",
+                11 => b"\x1b[23~",
+                12 => b"\x1b[24~",
+                _ => b"",
+            };
+            out.extend_from_slice(seq);
+        }
     }
     out
 }

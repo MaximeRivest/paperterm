@@ -6,7 +6,7 @@
   "application": "paperterm",
   "qtfb": true,
   "supportsVirtualKeyboard": true,
-  "disablesWindowedMode": false,
+  "disablesWindowedMode": true,
   "environment": {
     "RUST_BACKTRACE": "1"
   }
