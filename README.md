@@ -82,9 +82,6 @@ or the OSK `rfsh` key.
 Optional overrides can be set in `external.manifest.json` or (in takeover mode)
 `/home/root/xovi/exthome/appload/paperterm/paperterm.env`:
 
-- `PAPERTERM_REFRESH_MODE=ufast|fast` (`qtfb` mode; default `ufast`)
-- `PAPERTERM_FAST_MODE` / `PAPERTERM_CLEAN_MODE` / `PAPERTERM_FULL_MODE` (direct waveform modes; defaults `2` / `4` / `4` on OS 3.28+, `0` / `3` / `4` on OS 3.26–3.27)
-- `PAPERTERM_DEGHOST_MS` (direct mode idle clean pass delay; default `1200`, `0` disables)
 - `PAPERTERM_COLOR=0|1` (default `0`, strict 1-bit B&W)
 - `PAPERTERM_CURSOR=block|underline|bar` (default `block`)
 - `PAPERTERM_OSK=1|0` (default `1`; set `0` with a physical keyboard)

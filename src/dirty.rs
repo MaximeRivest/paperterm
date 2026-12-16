@@ -145,25 +145,17 @@ impl DirtyRegion {
         std::mem::take(&mut self.rects)
     }
 
-    /// Send partial updates to `display`. Returns the list of flushed rects.
-    pub fn flush_display(&mut self, display: &Display, clean: bool) -> Vec<Rect> {
+    /// Send partial updates to `display`. Returns `true` if any update was sent.
+    pub fn flush_display(&mut self, display: &Display) -> bool {
         let rects = self.take_rects();
         if rects.is_empty() {
-            return rects;
+            return false;
         }
-        for &r in &rects {
-            if clean {
-                display.update_clean(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
-            } else {
-                display.update_fast(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
-            }
+        for r in rects {
+            display.update_fast(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
         }
         display.flush_events();
-        rects
-    }
-
-    pub fn clear(&mut self) {
-        self.rects.clear();
+        true
     }
 }
 

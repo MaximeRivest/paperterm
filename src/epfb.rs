@@ -1,11 +1,9 @@
 //! Direct reMarkable Paper Pro e-ink waveform engine backend (takeover mode).
 //!
 //! Drives the vendor `libqsgepaper.so` (`EPFramebuffer`) directly with zero
-//! `xochitl` / Qt Scene Graph compositing overhead, enabling per-update
-//! waveform selection:
-//! - `CONTENT_MONO` + `MODE_FASTEST (0)`: instant live-ink partial updates
-//! - `CONTENT_MONO` + `MODE_QUALITY (3)`: clean partial de-ghosting (no flash)
-//! - `CONTENT_MONO` + `MODE_FULL (4)` + `full=1`: complete panel clear
+//! `xochitl` / Qt Scene Graph compositing overhead, using fast monochrome
+//! partial updates (`mode = 2` on OS 3.28+/3.29, `CONTENT_MONO` + `mode = 0`
+//! on OS 3.26–3.27) and `CompleteRefresh` (`full = true`) for full clears.
 //!
 //! Loading order:
 //! 1. `libquill.so` (if present in `LD_LIBRARY_PATH`, `.`, or `/home/root/quill`)
@@ -20,19 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Mutex;
 
 pub const CONTENT_MONO: i32 = 0;
-#[allow(dead_code)]
-pub const CONTENT_COLOR: i32 = 1;
 
-/// Ultra-fast pen-only waveform (OS 3.26–3.27 Mono mode 0; on OS 3.28+ `Pen`
-/// leaves Gallery 3 red/magenta residue when erasing black text).
-pub const MODE_FASTEST: i32 = 0;
+/// Fast monochrome waveform on OS 3.26–3.27 (paired with `CONTENT_MONO`).
+pub const MODE_FAST_V326: i32 = 0;
 /// Fast clean monochrome waveform on OS 3.28+/3.29 (empirically verified on
-/// OS 3.29.1.0: fast typing/editing with no red ghosting).
+/// OS 3.29.1.0: responsive typing/editing with no Gallery 3 red ghosting).
 pub const MODE_FAST_V329: i32 = 2;
-/// Crisp non-flashing mono quality waveform on OS 3.26–3.27 (with `CONTENT_MONO`).
-pub const MODE_QUALITY_V326: i32 = 3;
-/// High-quality ghost-clearing waveform (`full = true` for complete panel clear).
-pub const MODE_FULL: i32 = 4;
+/// Full panel clear waveform on OS 3.26–3.27 (`full = true`).
+pub const MODE_FULL_V326: i32 = 4;
 
 /// Qt `QImage::Format` values used by `libqsgepaper`.
 const QIMAGE_FORMAT_RGB32: i32 = 4;

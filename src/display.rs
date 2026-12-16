@@ -1,5 +1,5 @@
 //! Unified display backend:
-//! - `Qtfb`: AppLoad windowed/fullscreen shared-memory framebuffer (inside `xochitl`)
+//! - `Qtfb`: AppLoad fullscreen shared-memory framebuffer (inside `xochitl`)
 //! - `Direct`: Takeover direct `libqsgepaper` / `quill` hardware waveform engine
 
 use std::io;
@@ -9,26 +9,16 @@ use crate::epfb::{self, EpfbEngine};
 use crate::qtfb::{self, InputEvent, QtfbClient};
 use crate::surface::{PixFmt, Surface, DEFAULT_H, DEFAULT_W};
 
-pub struct DirectConfig {
-    pub fast_mode: i32,
-    pub clean_mode: i32,
-    pub full_mode: i32,
-}
-
 pub enum Display {
     Qtfb(QtfbClient),
-    Direct(EpfbEngine, DirectConfig),
-}
-
-fn env_i32(name: &str) -> Option<i32> {
-    std::env::var(name).ok().and_then(|s| s.parse().ok())
+    Direct(EpfbEngine),
 }
 
 impl Display {
     /// Open either `qtfb` (default when launched from AppLoad with `QTFB_KEY`)
     /// or direct hardware takeover mode (only when `PAPERTERM_BACKEND=direct`,
     /// set by `paperterm-takeover.sh` after stopping `xochitl`).
-    pub fn open(qtfb_refresh_mode: i32) -> io::Result<(Self, Surface)> {
+    pub fn open() -> io::Result<(Self, Surface)> {
         let want_direct = std::env::var("PAPERTERM_BACKEND").as_deref() == Ok("direct");
         if want_direct {
             let eng = EpfbEngine::open()?;
@@ -47,24 +37,7 @@ impl Display {
                     fmt,
                 )
             };
-            let (default_fast, default_clean, default_full) = if eng.is_v329_abi() {
-                // OS 3.28+/3.29 empirically verified: mode 2 is fast and free of
-                // Gallery 3 red ghosting; mode 4 cleans residual ghosting.
-                (epfb::MODE_FAST_V329, epfb::MODE_FULL, epfb::MODE_FULL)
-            } else {
-                // OS 3.26-3.27 with explicit EPContentType::Mono.
-                (epfb::MODE_FASTEST, epfb::MODE_QUALITY_V326, epfb::MODE_FULL)
-            };
-            let cfg = DirectConfig {
-                fast_mode: env_i32("PAPERTERM_FAST_MODE").unwrap_or(default_fast),
-                clean_mode: env_i32("PAPERTERM_CLEAN_MODE").unwrap_or(default_clean),
-                full_mode: env_i32("PAPERTERM_FULL_MODE").unwrap_or(default_full),
-            };
-            eprintln!(
-                "paperterm: direct waveform modes fast={} clean={} full={}",
-                cfg.fast_mode, cfg.clean_mode, cfg.full_mode
-            );
-            return Ok((Self::Direct(eng, cfg), surface));
+            return Ok((Self::Direct(eng), surface));
         }
 
         let key_str = std::env::var("QTFB_KEY").map_err(|_| {
@@ -83,7 +56,7 @@ impl Display {
             DEFAULT_H,
             2,
         )?;
-        let _ = client.set_refresh_mode(qtfb_refresh_mode);
+        let _ = client.set_refresh_mode(qtfb::REFRESH_MODE_UFAST);
         let fb = client.framebuffer();
         let (ptr, len) = (fb.as_mut_ptr(), fb.len());
         let surface = unsafe {
@@ -93,13 +66,13 @@ impl Display {
     }
 
     pub fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct(_, _))
+        matches!(self, Self::Direct(_))
     }
 
     pub fn qtfb_fd(&self) -> Option<RawFd> {
         match self {
             Self::Qtfb(c) => Some(c.raw_fd()),
-            Self::Direct(_, _) => None,
+            Self::Direct(_) => None,
         }
     }
 
@@ -107,32 +80,34 @@ impl Display {
     pub fn update_all(&self, w: usize, h: usize) -> io::Result<()> {
         match self {
             Self::Qtfb(c) => c.update_all(),
-            Self::Direct(e, cfg) => {
-                e.swap(0, 0, w as i32, h as i32, cfg.full_mode, true, epfb::CONTENT_MONO);
+            Self::Direct(e) => {
+                let mode = if e.is_v329_abi() {
+                    epfb::MODE_FAST_V329
+                } else {
+                    epfb::MODE_FULL_V326
+                };
+                e.swap(0, 0, w as i32, h as i32, mode, true, epfb::CONTENT_MONO);
                 e.process_events();
                 Ok(())
             }
         }
     }
 
-    /// Low-latency monochrome partial update (`EPScreenMode::Mono` on OS 3.29,
-    /// `Mono` Mode 0 on OS 3.26–3.27; overrideable via `PAPERTERM_FAST_MODE`).
+    /// Low-latency monochrome partial update (`mode = 2` on OS 3.28+/3.29,
+    /// `CONTENT_MONO` + `mode = 0` on OS 3.26–3.27).
     pub fn update_fast(&self, x: i32, y: i32, w: i32, h: i32) {
         match self {
             Self::Qtfb(c) => {
                 let _ = c.update_partial(x, y, w, h);
             }
-            Self::Direct(e, cfg) => {
-                e.swap(x, y, w, h, cfg.fast_mode, false, epfb::CONTENT_MONO);
+            Self::Direct(e) => {
+                let mode = if e.is_v329_abi() {
+                    epfb::MODE_FAST_V329
+                } else {
+                    epfb::MODE_FAST_V326
+                };
+                e.swap(x, y, w, h, mode, false, epfb::CONTENT_MONO);
             }
-        }
-    }
-
-    /// Non-flashing crisp monochrome partial update used for automatic idle
-    /// de-ghosting. No-op on `qtfb`.
-    pub fn update_clean(&self, x: i32, y: i32, w: i32, h: i32) {
-        if let Self::Direct(e, cfg) = self {
-            e.swap(x, y, w, h, cfg.clean_mode, false, epfb::CONTENT_MONO);
         }
     }
 
@@ -142,8 +117,13 @@ impl Display {
             Self::Qtfb(c) => {
                 let _ = c.request_full_refresh();
             }
-            Self::Direct(e, cfg) => {
-                e.swap(0, 0, w as i32, h as i32, cfg.full_mode, true, epfb::CONTENT_MONO);
+            Self::Direct(e) => {
+                let mode = if e.is_v329_abi() {
+                    epfb::MODE_FAST_V329
+                } else {
+                    epfb::MODE_FULL_V326
+                };
+                e.swap(0, 0, w as i32, h as i32, mode, true, epfb::CONTENT_MONO);
                 e.process_events();
             }
         }
@@ -154,7 +134,7 @@ impl Display {
     pub fn pump(&self) -> io::Result<Vec<InputEvent>> {
         match self {
             Self::Qtfb(c) => c.drain_events(),
-            Self::Direct(e, _) => {
+            Self::Direct(e) => {
                 e.process_events();
                 Ok(Vec::new())
             }
@@ -162,7 +142,7 @@ impl Display {
     }
 
     pub fn flush_events(&self) {
-        if let Self::Direct(e, _) = self {
+        if let Self::Direct(e) = self {
             e.process_events();
         }
     }

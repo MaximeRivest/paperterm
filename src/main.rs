@@ -3,15 +3,13 @@
 //! `libqsgepaper`/`quill` takeover) + PSF2 renderer + OSK + raw evdev input.
 //!
 //! Environment knobs (all optional; fast monochrome defaults active out of the box):
-//! - `PAPERTERM_BACKEND=auto|direct` (auto uses `qtfb` when `QTFB_KEY` is set, else direct takeover)
-//! - `PAPERTERM_REFRESH_MODE=ufast|fast` (qtfb mode; default: `ufast`)
+//! - `PAPERTERM_BACKEND=auto|direct` (auto uses `qtfb` when `QTFB_KEY` is set; direct set by `paperterm-takeover.sh`)
 //! - `PAPERTERM_COLOR=0|1` (default: `0`, strict 1-bit B&W + `NO_COLOR=1`)
 //! - `PAPERTERM_CURSOR=block|underline|bar` (default: `block`)
 //! - `PAPERTERM_OSK=1|0` (default: `1`; set `0` with a physical keyboard)
 //! - `PAPERTERM_OSK_FLASH=0|1` (default: `0`, avoids 2 extra refreshes per tap)
 //! - `PAPERTERM_COALESCE_MS` (default: `4`, settle window for multi-chunk redraws)
 //! - `PAPERTERM_MIN_FRAME_MS` (default: `25` direct / `50` qtfb)
-//! - `PAPERTERM_DEGHOST_MS` (direct mode idle Mode-3 clean pass; default: `1200`, `0` disables)
 //! - `PAPERTERM_FONT=12x24|16x32|32x64` (default: `16x32`)
 
 mod dirty;
@@ -42,7 +40,7 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Op
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
-use crate::dirty::{DirtyRegion, Rect};
+use crate::dirty::DirtyRegion;
 use crate::display::Display;
 use crate::evdev::{EvdevEvent, EvdevInputs};
 use crate::keys::KeyAction;
@@ -56,7 +54,6 @@ const DIRECT_QT_PUMP_WINDOW_MS: u64 = 1500;
 const DEFAULT_COALESCE_MS: u64 = 4;
 const DEFAULT_QTFB_MIN_FRAME_MS: u64 = 50;
 const DEFAULT_DIRECT_MIN_FRAME_MS: u64 = 25;
-const DEFAULT_DEGHOST_IDLE_MS: u64 = 1200;
 const KBD_RESCAN_SECS: u64 = 2;
 
 const FONT_16X32: &[u8] = include_bytes!("../fonts/spleen-16x32.psfu");
@@ -174,76 +171,6 @@ impl FramePacer {
     }
 }
 
-/// Tracks Mode-0 fast partial updates in direct takeover mode and schedules a
-/// non-flashing Mode-3 partial quality refresh over only the affected area once
-/// the user pauses typing.
-struct DeghostTracker {
-    idle_delay: Duration,
-    region: DirtyRegion,
-    fast_updates: usize,
-    accumulated_area: usize,
-    last_fast: Option<Instant>,
-    screen_area: usize,
-}
-
-impl DeghostTracker {
-    fn new(idle_delay: Duration, screen_w: usize, screen_h: usize) -> Self {
-        Self {
-            idle_delay,
-            region: DirtyRegion::default(),
-            fast_updates: 0,
-            accumulated_area: 0,
-            last_fast: None,
-            screen_area: screen_w * screen_h,
-        }
-    }
-
-    fn enabled(&self) -> bool {
-        !self.idle_delay.is_zero()
-    }
-
-    fn record(&mut self, rects: &[Rect], now: Instant) {
-        if !self.enabled() || rects.is_empty() {
-            return;
-        }
-        for &r in rects {
-            self.region.add(r.x, r.y, r.w, r.h);
-            self.accumulated_area = self.accumulated_area.saturating_add(r.area());
-        }
-        self.fast_updates += 1;
-        self.last_fast = Some(now);
-    }
-
-    fn needs_clean(&self) -> bool {
-        if !self.enabled() || self.region.is_empty() {
-            return false;
-        }
-        // Clean after >= 6 fast partial updates OR after a large scroll (>20% panel).
-        self.fast_updates >= 6 || self.accumulated_area >= self.screen_area / 5
-    }
-
-    fn next_deadline(&self) -> Option<Instant> {
-        if !self.needs_clean() {
-            return None;
-        }
-        self.last_fast.map(|t| t + self.idle_delay)
-    }
-
-    fn maybe_clean(&mut self, now: Instant, display: &Display) {
-        if self.next_deadline().is_some_and(|d| now >= d) {
-            self.region.flush_display(display, true);
-            self.reset();
-        }
-    }
-
-    fn reset(&mut self) {
-        self.region.clear();
-        self.fast_updates = 0;
-        self.accumulated_area = 0;
-        self.last_fast = None;
-    }
-}
-
 fn env_flag(name: &str, default: bool) -> bool {
     match std::env::var(name).as_deref() {
         Ok("1") | Ok("true") | Ok("yes") | Ok("on") => true,
@@ -288,10 +215,6 @@ fn run() -> std::io::Result<()> {
     let show_osk = env_flag("PAPERTERM_OSK", true);
     let osk_flash = env_flag("PAPERTERM_OSK_FLASH", false);
     let cursor_style = CursorStyle::from_env();
-    let refresh_mode = match std::env::var("PAPERTERM_REFRESH_MODE").as_deref() {
-        Ok("fast") => qtfb::REFRESH_MODE_FAST,
-        _ => qtfb::REFRESH_MODE_UFAST,
-    };
 
     let font_data: &[u8] = match std::env::var("PAPERTERM_FONT").as_deref() {
         Ok("12x24") => FONT_12X24,
@@ -301,7 +224,7 @@ fn run() -> std::io::Result<()> {
     let font = font::Psf2Font::parse(font_data).map_err(std::io::Error::other)?;
 
     // ---- display backend (qtfb or direct libqsgepaper/quill takeover) ----
-    let (display, mut surface) = Display::open(refresh_mode)?;
+    let (display, mut surface) = Display::open()?;
     let is_direct = display.is_direct();
     let screen_w = surface.w;
     let screen_h = surface.h;
@@ -313,11 +236,6 @@ fn run() -> std::io::Result<()> {
         DEFAULT_QTFB_MIN_FRAME_MS
     };
     let min_frame = Duration::from_millis(env_u64("PAPERTERM_MIN_FRAME_MS", default_min_frame));
-    let deghost_idle = if is_direct {
-        Duration::from_millis(env_u64("PAPERTERM_DEGHOST_MS", DEFAULT_DEGHOST_IDLE_MS))
-    } else {
-        Duration::ZERO
-    };
 
     // Geometry: terminal on top, optional OSK band at the bottom.
     let osk_h = if show_osk { OSK_H.min(screen_h / 2) } else { 0 };
@@ -425,7 +343,6 @@ fn run() -> std::io::Result<()> {
     let mut term_dirty = true;
     let mut dirty = DirtyRegion::default();
     let mut pacer = FramePacer::new(Instant::now(), coalesce, min_frame);
-    let mut deghost = DeghostTracker::new(deghost_idle, screen_w, screen_h);
     let mut last_kbd_rescan = Instant::now();
     let mut last_direct_swap: Option<Instant> = None;
     pacer.mark_immediate();
@@ -447,10 +364,7 @@ fn run() -> std::io::Result<()> {
         } else {
             Duration::from_millis(IDLE_POLL_MS)
         };
-        let mut timeout = pacer.poll_timeout(loop_now, idle);
-        if let Some(deg_at) = deghost.next_deadline() {
-            timeout = timeout.min(deg_at.saturating_duration_since(loop_now));
-        }
+        let timeout = pacer.poll_timeout(loop_now, idle);
 
         events.clear();
         poller.wait(&mut events, Some(timeout))?;
@@ -497,7 +411,6 @@ fn run() -> std::io::Result<()> {
                             &mut drag,
                             &mut term_dirty,
                             &mut pacer,
-                            &mut deghost,
                         )?;
                     }
                 }
@@ -515,7 +428,6 @@ fn run() -> std::io::Result<()> {
                         EvdevEvent::Quit => break 'main,
                         EvdevEvent::FullRefresh => {
                             display.full_refresh(screen_w, screen_h);
-                            deghost.reset();
                         }
                         EvdevEvent::Key { action, ctrl, alt } => {
                             send_key_to_pty(action, ctrl, alt, &mut term, &mut pty, &mut term_dirty, &mut pacer)?;
@@ -534,7 +446,6 @@ fn run() -> std::io::Result<()> {
                                 &mut drag,
                                 &mut term_dirty,
                                 &mut pacer,
-                                &mut deghost,
                             )?;
                         }
                     }
@@ -642,10 +553,8 @@ fn run() -> std::io::Result<()> {
                 );
             }
 
-            let flushed = dirty.flush_display(&display, false);
-            if !flushed.is_empty() {
+            if dirty.flush_display(&display) {
                 pacer.on_flushed(flush_now);
-                deghost.record(&flushed, flush_now);
                 if is_direct {
                     last_direct_swap = Some(flush_now);
                 }
@@ -654,10 +563,6 @@ fn run() -> std::io::Result<()> {
             }
         } else if !dirty.is_empty() && !pacer.has_pending() {
             pacer.mark_immediate();
-        } else if !pacer.has_pending() && dirty.is_empty() {
-            // Idle in direct mode: run a quiet non-flashing Mode-3 clean pass
-            // over only the areas recently updated in Mode-0.
-            deghost.maybe_clean(flush_now, &display);
         }
     }
 
@@ -699,7 +604,6 @@ fn handle_pointer_or_vkb(
     drag: &mut Option<(i32, i32)>,
     term_dirty: &mut bool,
     pacer: &mut FramePacer,
-    deghost: &mut DeghostTracker,
 ) -> std::io::Result<()> {
     match ev.input_type {
         qtfb::INPUT_VKB_PRESS => {
@@ -713,7 +617,7 @@ fn handle_pointer_or_vkb(
                     let osk_events = kbd.press(ev.dev_id, ev.x, ev.y, surface, font);
                     process_osk_events(
                         osk_events, display, surface.w, surface.h, term, pty, dirty, term_dirty,
-                        pacer, deghost,
+                        pacer,
                     )?;
                     return Ok(());
                 }
@@ -742,7 +646,6 @@ fn handle_pointer_or_vkb(
                 let osk_events = kbd.release(ev.dev_id, surface, font);
                 process_osk_events(
                     osk_events, display, surface.w, surface.h, term, pty, dirty, term_dirty, pacer,
-                    deghost,
                 )?;
             }
         }
@@ -762,7 +665,6 @@ fn process_osk_events(
     dirty: &mut DirtyRegion,
     term_dirty: &mut bool,
     pacer: &mut FramePacer,
-    deghost: &mut DeghostTracker,
 ) -> std::io::Result<()> {
     for oev in events {
         match oev {
@@ -771,7 +673,6 @@ fn process_osk_events(
             }
             osk::OskEvent::FullRefresh => {
                 display.full_refresh(screen_w, screen_h);
-                deghost.reset();
             }
             osk::OskEvent::Redraw(rects) => {
                 for (x, y, w, h) in rects {
@@ -839,32 +740,5 @@ mod tests {
         let t1 = t0 + Duration::from_millis(5);
         p.mark_immediate();
         assert!(p.is_ready(t1));
-    }
-
-    #[test]
-    fn deghost_tracker_triggers_after_idle_or_large_scroll() {
-        let t0 = Instant::now();
-        let mut d = DeghostTracker::new(Duration::from_millis(1200), 1620, 2160);
-
-        // Single tiny keystroke does not immediately warrant a clean pass.
-        d.record(&[Rect { x: 0, y: 0, w: 16, h: 32 }], t0);
-        assert!(d.next_deadline().is_none());
-
-        // 5 more fast updates => schedules clean pass at last_fast + 1200ms.
-        for i in 1..=5 {
-            d.record(
-                &[Rect { x: i * 16, y: 0, w: 16, h: 32 }],
-                t0 + Duration::from_millis(i as u64 * 50),
-            );
-        }
-        assert_eq!(d.next_deadline(), Some(t0 + Duration::from_millis(250 + 1200)));
-
-        // Reset clears pending clean pass.
-        d.reset();
-        assert!(d.next_deadline().is_none());
-
-        // Large scroll (>20% screen) schedules clean pass after just 1 update.
-        d.record(&[Rect { x: 0, y: 0, w: 1620, h: 1000 }], t0);
-        assert_eq!(d.next_deadline(), Some(t0 + Duration::from_millis(1200)));
     }
 }

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run PaperTerm in direct takeover mode: stops xochitl, drives libqsgepaper
-# (EPContentType::Mono Mode 0 + idle Mode 3 de-ghosting) with raw evdev input
+# (fast clean monochrome mode 2 on OS 3.28+/3.29) with raw evdev input
 # (Type Folio/USB keyboard, touch, pen, power button), and ALWAYS restores
 # xochitl on exit.
 #
@@ -19,7 +19,7 @@ restore() {
 trap restore EXIT INT TERM
 
 # Optional per-device env overrides (e.g. PAPERTERM_OSK=0, PAPERTERM_FONT=12x24,
-# PAPERTERM_CURSOR=underline, PAPERTERM_DEGHOST_MS=1200).
+# PAPERTERM_CURSOR=underline).
 if [ -f "$HERE/paperterm.env" ]; then
     set -a
     # shellcheck disable=SC1091
