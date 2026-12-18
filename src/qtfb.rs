@@ -22,8 +22,8 @@ pub const UPDATE_PARTIAL: i32 = 1;
 /// FBFMT_RMPP_RGB565: native 1620x2160, 2 bytes/pixel, stride = 3240.
 pub const FBFMT_RMPP_RGB565: u8 = 3;
 
-#[allow(dead_code)]
 pub const REFRESH_MODE_UFAST: i32 = 0;
+#[allow(dead_code)]
 pub const REFRESH_MODE_FAST: i32 = 1;
 
 // Input event types (server -> client).
@@ -54,9 +54,12 @@ pub struct QtfbClient {
     fd: RawFd,
     shm: *mut u8,
     shm_len: usize,
+    #[allow(dead_code)]
     pub width: usize,
+    #[allow(dead_code)]
     pub height: usize,
     /// bytes per pixel
+    #[allow(dead_code)]
     pub bpp: usize,
 }
 

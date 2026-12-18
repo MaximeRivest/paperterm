@@ -1,12 +1,28 @@
 //! paperterm — terminal emulator for the reMarkable Paper Pro.
-//! alacritty_terminal core + native qtfb client + PSF2 renderer + on-screen keyboard.
+//! alacritty_terminal core + dual display backend (`qtfb` AppLoad or direct
+//! `libqsgepaper`/`quill` takeover) + PSF2 renderer + OSK + raw evdev input.
+//!
+//! Environment knobs (all optional; fast monochrome defaults active out of the box):
+//! - `PAPERTERM_BACKEND=auto|direct` (auto uses `qtfb` when `QTFB_KEY` is set; direct set by `paperterm-takeover.sh`)
+//! - `PAPERTERM_COLOR=0|1` (default: `0`, strict 1-bit B&W + `NO_COLOR=1`)
+//! - `PAPERTERM_CURSOR=block|underline|bar` (default: `block`)
+//! - `PAPERTERM_OSK=1|0` (default: `1`; set `0` with a physical keyboard)
+//! - `PAPERTERM_OSK_FLASH=0|1` (default: `0`, avoids 2 extra refreshes per tap)
+//! - `PAPERTERM_COALESCE_MS` (default: `4`, settle window for multi-chunk redraws)
+//! - `PAPERTERM_MIN_FRAME_MS` (default: `25` direct / `50` qtfb)
+//! - `PAPERTERM_FONT=12x24|16x32|32x64` (default: `16x32`)
 
+mod dirty;
+mod display;
+mod epfb;
+mod evdev;
 mod font;
 mod keys;
 mod osk;
 mod palette;
 mod qtfb;
 mod render;
+mod surface;
 
 use std::io::{ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
@@ -15,7 +31,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -24,10 +40,21 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Op
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use polling::{Event as PollEvent, Events, PollMode, Poller};
 
-use crate::render::{TermArea, SCREEN_W};
+use crate::dirty::DirtyRegion;
+use crate::display::Display;
+use crate::evdev::{EvdevEvent, EvdevInputs};
+use crate::keys::KeyAction;
+use crate::render::{CursorStyle, ScreenCache, TermArea};
+use crate::surface::Surface;
 
-const SCREEN_H: usize = 2160;
 const OSK_H: usize = 460;
+const IDLE_POLL_MS: u64 = 300;
+const DIRECT_QT_PUMP_MS: u64 = 25;
+const DIRECT_QT_PUMP_WINDOW_MS: u64 = 1500;
+const DEFAULT_COALESCE_MS: u64 = 4;
+const DEFAULT_QTFB_MIN_FRAME_MS: u64 = 50;
+const DEFAULT_DIRECT_MIN_FRAME_MS: u64 = 25;
+const KBD_RESCAN_SECS: u64 = 2;
 
 const FONT_16X32: &[u8] = include_bytes!("../fonts/spleen-16x32.psfu");
 const FONT_12X24: &[u8] = include_bytes!("../fonts/spleen-12x24.psfu");
@@ -67,31 +94,96 @@ impl AsRawFd for FdSource {
     }
 }
 
-/// Union of dirty pixel rects for one frame.
-#[derive(Default)]
-struct DirtyRegion {
-    rect: Option<(usize, usize, usize, usize)>,
+/// Adaptive frame pacer for e-ink:
+/// - Coalesces multi-chunk PTY redraws over a tiny settle window (`coalesce`).
+/// - Caps continuous bursts/scrolling to `min_interval` so the display never
+///   builds a refresh backlog behind keyboard input.
+/// - Flushes single keystrokes and immediate UI actions with minimal latency.
+struct FramePacer {
+    coalesce: Duration,
+    min_interval: Duration,
+    last_flush: Instant,
+    pty_dirty_since: Option<Instant>,
+    last_pty_at: Option<Instant>,
+    immediate_dirty: bool,
 }
 
-impl DirtyRegion {
-    fn add(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        self.rect = Some(match self.rect {
-            None => (x, y, w, h),
-            Some((rx, ry, rw, rh)) => {
-                let x0 = rx.min(x);
-                let y0 = ry.min(y);
-                let x1 = (rx + rw).max(x + w);
-                let y1 = (ry + rh).max(y + h);
-                (x0, y0, x1 - x0, y1 - y0)
-            }
-        });
-    }
-
-    fn flush(&mut self, client: &qtfb::QtfbClient) {
-        if let Some((x, y, w, h)) = self.rect.take() {
-            let _ = client.update_partial(x as i32, y as i32, w as i32, h as i32);
+impl FramePacer {
+    fn new(now: Instant, coalesce: Duration, min_interval: Duration) -> Self {
+        Self {
+            coalesce,
+            min_interval,
+            last_flush: now.checked_sub(min_interval).unwrap_or(now),
+            pty_dirty_since: None,
+            last_pty_at: None,
+            immediate_dirty: false,
         }
     }
+
+    fn mark_pty(&mut self, now: Instant) {
+        self.pty_dirty_since.get_or_insert(now);
+        self.last_pty_at = Some(now);
+    }
+
+    fn mark_immediate(&mut self) {
+        self.immediate_dirty = true;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.immediate_dirty || self.pty_dirty_since.is_some()
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.has_pending() {
+            return None;
+        }
+        let earliest = self.last_flush + self.min_interval;
+        if self.immediate_dirty {
+            return Some(earliest.max(now));
+        }
+        let first = self.pty_dirty_since.unwrap();
+        let last = self.last_pty_at.unwrap_or(first);
+        let settle = last + self.coalesce;
+        let max_defer = first + self.min_interval.max(self.coalesce.saturating_mul(3));
+        Some(settle.min(max_defer).max(earliest))
+    }
+
+    fn is_ready(&self, now: Instant) -> bool {
+        self.next_deadline(now).is_some_and(|d| now >= d)
+    }
+
+    fn poll_timeout(&self, now: Instant, idle: Duration) -> Duration {
+        match self.next_deadline(now) {
+            None => idle,
+            Some(d) => d.saturating_duration_since(now),
+        }
+    }
+
+    fn on_flushed(&mut self, now: Instant) {
+        self.last_flush = now;
+        self.on_no_change();
+    }
+
+    fn on_no_change(&mut self) {
+        self.pty_dirty_since = None;
+        self.last_pty_at = None;
+        self.immediate_dirty = false;
+    }
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name).as_deref() {
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on") => true,
+        Ok("0") | Ok("false") | Ok("no") | Ok("off") => false,
+        _ => default,
+    }
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
 }
 
 fn single_instance_lock() -> bool {
@@ -114,18 +206,15 @@ fn main() {
 }
 
 fn run() -> std::io::Result<()> {
-    let key: i32 = std::env::var("QTFB_KEY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| {
-            eprintln!("paperterm: QTFB_KEY not set (must be launched from AppLoad)");
-            std::process::exit(2);
-        });
-
     if !single_instance_lock() {
         eprintln!("paperterm: another instance is running, exiting");
         return Ok(());
     }
+
+    let mono = !env_flag("PAPERTERM_COLOR", false);
+    let show_osk = env_flag("PAPERTERM_OSK", true);
+    let osk_flash = env_flag("PAPERTERM_OSK_FLASH", false);
+    let cursor_style = CursorStyle::from_env();
 
     let font_data: &[u8] = match std::env::var("PAPERTERM_FONT").as_deref() {
         Ok("12x24") => FONT_12X24,
@@ -134,25 +223,43 @@ fn run() -> std::io::Result<()> {
     };
     let font = font::Psf2Font::parse(font_data).map_err(std::io::Error::other)?;
 
-    // Geometry: terminal on top, OSK band at the bottom.
-    let term_h = SCREEN_H - OSK_H;
+    // ---- display backend (qtfb or direct libqsgepaper/quill takeover) ----
+    let (display, mut surface) = Display::open()?;
+    let is_direct = display.is_direct();
+    let screen_w = surface.w;
+    let screen_h = surface.h;
+
+    let coalesce = Duration::from_millis(env_u64("PAPERTERM_COALESCE_MS", DEFAULT_COALESCE_MS));
+    let default_min_frame = if is_direct {
+        DEFAULT_DIRECT_MIN_FRAME_MS
+    } else {
+        DEFAULT_QTFB_MIN_FRAME_MS
+    };
+    let min_frame = Duration::from_millis(env_u64("PAPERTERM_MIN_FRAME_MS", default_min_frame));
+
+    // Geometry: terminal on top, optional OSK band at the bottom.
+    let osk_h = if show_osk { OSK_H.min(screen_h / 2) } else { 0 };
+    let term_h = screen_h - osk_h;
     let area = TermArea {
-        cols: SCREEN_W / font.width,
+        cols: screen_w / font.width,
         rows: term_h / font.height,
         cw: font.width,
         ch: font.height,
-        x0: (SCREEN_W % font.width) / 2,
+        x0: (screen_w % font.width) / 2,
         y0: 0,
     };
     eprintln!(
-        "paperterm: starting, {}x{} cells, font {}x{}, key {}",
-        area.cols, area.rows, font.width, font.height, key
+        "paperterm: starting backend={} {}x{} ({}x{} cells), font {}x{}, mono={}, osk={}",
+        if is_direct { "direct" } else { "qtfb" },
+        screen_w,
+        screen_h,
+        area.cols,
+        area.rows,
+        font.width,
+        font.height,
+        mono,
+        show_osk,
     );
-
-    // ---- qtfb ----
-    let mut client = qtfb::QtfbClient::connect(key, qtfb::FBFMT_RMPP_RGB565, SCREEN_W, SCREEN_H, 2)?;
-    // Low-latency waveform for typing. NOTE: server stalls this connection 1s.
-    let _ = client.set_refresh_mode(qtfb::REFRESH_MODE_FAST);
 
     // ---- terminal + pty ----
     tty::setup_env();
@@ -172,7 +279,17 @@ fn run() -> std::io::Result<()> {
         cell_height: font.height as u16,
     };
     let mut env = std::collections::HashMap::new();
-    env.insert("TERM".into(), "xterm-256color".into());
+    let term_name = std::env::var("PAPERTERM_TERM").unwrap_or_else(|_| {
+        if mono {
+            "xterm".into()
+        } else {
+            "xterm-256color".into()
+        }
+    });
+    env.insert("TERM".into(), term_name);
+    if mono {
+        env.insert("NO_COLOR".into(), "1".into());
+    }
     env.insert("HOME".into(), "/home/root".into());
     env.insert(
         "PATH".into(),
@@ -187,11 +304,23 @@ fn run() -> std::io::Result<()> {
     };
     let mut pty = tty::new(&pty_options, window_size, 0)?;
 
-    // ---- polling: key 0 = pty, key 1 = SIGCHLD pipe, key 2 = qtfb socket ----
+    // ---- polling: 0=pty, 1=SIGCHLD, 2=qtfb, 3=evdev (takeover) ----
     let poller = Arc::new(Poller::new()?);
+    let mut evdev_inputs = if is_direct {
+        Some(EvdevInputs::open(screen_w, screen_h))
+    } else {
+        None
+    };
     unsafe {
         pty.register(&poller, PollEvent::readable(0), PollMode::Level)?;
-        poller.add_with_mode(&FdSource(client.raw_fd()), PollEvent::readable(2), PollMode::Level)?;
+        if let Some(fd) = display.qtfb_fd() {
+            poller.add_with_mode(&FdSource(fd), PollEvent::readable(2), PollMode::Level)?;
+        }
+        if let Some(ref inputs) = evdev_inputs {
+            for fd in inputs.raw_fds() {
+                poller.add_with_mode(&FdSource(fd), PollEvent::readable(3), PollMode::Level)?;
+            }
+        }
     }
 
     let sigterm = Arc::new(AtomicBool::new(false));
@@ -199,30 +328,49 @@ fn run() -> std::io::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&sigterm))?;
 
     let palette = palette::Palette::new();
-    let mut kbd = osk::Osk::new(term_h, OSK_H);
+    let mut kbd = show_osk.then(|| osk::Osk::new(term_h, osk_h, osk_flash));
+    let mut cache = ScreenCache::new(area.cols, area.rows);
 
-    // Initial paint: white screen, keyboard, full update.
-    render::fill_rect(client.framebuffer(), 0, 0, SCREEN_W, SCREEN_H, render::WHITE);
-    {
-        let fb = client.framebuffer();
-        kbd.draw_all(fb, &font);
+    // Initial paint: white screen, optional keyboard, full crisp refresh.
+    render::fill_rect(&mut surface, 0, 0, screen_w, screen_h, render::WHITE);
+    if let Some(ref k) = kbd {
+        k.draw_all(&mut surface, &font);
     }
-    client.update_all()?;
+    display.update_all(screen_w, screen_h)?;
 
     let mut events = Events::with_capacity(NonZeroUsize::new(32).unwrap());
     let mut buf = [0u8; 65536];
-    let mut activity = true; // force first render
+    let mut term_dirty = true;
     let mut dirty = DirtyRegion::default();
-    // Touch-drag scrolling state on the terminal area.
-    let mut drag: Option<(i32, i32)> = None; // (dev_id, last_y)
+    let mut pacer = FramePacer::new(Instant::now(), coalesce, min_frame);
+    let mut last_kbd_rescan = Instant::now();
+    let mut last_direct_swap: Option<Instant> = None;
+    pacer.mark_immediate();
+    let mut drag: Option<(i32, i32)> = None;
 
     'main: loop {
         if sigterm.load(Ordering::Relaxed) {
             break 'main;
         }
 
+        let loop_now = Instant::now();
+        let idle = if is_direct
+            && last_direct_swap.is_some_and(|t| {
+                loop_now.duration_since(t) < Duration::from_millis(DIRECT_QT_PUMP_WINDOW_MS)
+            })
+        {
+            // Keep Qt/libqsgepaper internal TMode timers responsive right after swaps.
+            Duration::from_millis(DIRECT_QT_PUMP_MS)
+        } else {
+            Duration::from_millis(IDLE_POLL_MS)
+        };
+        let timeout = pacer.poll_timeout(loop_now, idle);
+
         events.clear();
-        poller.wait(&mut events, Some(Duration::from_millis(300)))?;
+        poller.wait(&mut events, Some(timeout))?;
+
+        let now = Instant::now();
+        let mut evdev_ready = false;
 
         for ev in events.iter() {
             match ev.key {
@@ -236,27 +384,94 @@ fn run() -> std::io::Result<()> {
                         Ok(0) => break,
                         Ok(n) => {
                             parser.advance(&mut term, &buf[..n]);
-                            activity = true;
+                            term_dirty = true;
+                            pacer.mark_pty(now);
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(_) => break, // EIO: child gone; Exited event follows
+                        Err(_) => break,
                     }
                 },
                 2 => {
-                    let input = match client.drain_events() {
+                    let input = match display.pump() {
                         Ok(v) => v,
-                        Err(_) => break 'main, // window closed
+                        Err(_) => break 'main, // qtfb window closed
                     };
                     for iev in input {
-                        handle_input(
-                            iev, &mut kbd, &mut client, &mut term, &mut pty, &font, &area,
-                            &mut dirty, &mut drag, &mut activity,
+                        handle_pointer_or_vkb(
+                            iev,
+                            kbd.as_mut(),
+                            &display,
+                            &mut surface,
+                            &mut term,
+                            &mut pty,
+                            &font,
+                            &area,
+                            &mut dirty,
+                            &mut drag,
+                            &mut term_dirty,
+                            &mut pacer,
                         )?;
                     }
                 }
+                3 => {
+                    evdev_ready = true;
+                }
                 _ => {}
             }
+        }
+
+        if evdev_ready {
+            if let Some(ref mut inputs) = evdev_inputs {
+                for eev in inputs.drain_all() {
+                    match eev {
+                        EvdevEvent::Quit => break 'main,
+                        EvdevEvent::FullRefresh => {
+                            display.full_refresh(screen_w, screen_h);
+                        }
+                        EvdevEvent::Key { action, ctrl, alt } => {
+                            send_key_to_pty(action, ctrl, alt, &mut term, &mut pty, &mut term_dirty, &mut pacer)?;
+                        }
+                        EvdevEvent::Pointer(iev) => {
+                            handle_pointer_or_vkb(
+                                iev,
+                                kbd.as_mut(),
+                                &display,
+                                &mut surface,
+                                &mut term,
+                                &mut pty,
+                                &font,
+                                &area,
+                                &mut dirty,
+                                &mut drag,
+                                &mut term_dirty,
+                                &mut pacer,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Periodically check for hot-plugged keyboards (e.g. Type Folio attached mid-session).
+        if let Some(ref mut inputs) = evdev_inputs {
+            if now.duration_since(last_kbd_rescan) >= Duration::from_secs(KBD_RESCAN_SECS) {
+                last_kbd_rescan = now;
+                for fd in inputs.rescan_keyboards() {
+                    unsafe {
+                        let _ = poller.add_with_mode(
+                            &FdSource(fd),
+                            PollEvent::readable(3),
+                            PollMode::Level,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Keep direct Qt/libqsgepaper event queue pumped cleanly.
+        if is_direct {
+            display.flush_events();
         }
 
         // Term-emitted events (query replies etc.).
@@ -264,85 +479,150 @@ fn run() -> std::io::Result<()> {
             match event {
                 Event::PtyWrite(text) => write_pty(&mut pty, text.as_bytes())?,
                 Event::Exit | Event::ChildExit(_) => break 'main,
-                Event::Wakeup => activity = true,
+                Event::Wakeup => {
+                    term_dirty = true;
+                    pacer.mark_pty(now);
+                }
                 _ => {}
             }
         }
 
-        if activity {
-            activity = false;
-            let damage: Option<Vec<LineDamageBounds>> = match term.damage() {
-                TermDamage::Full => None,
-                TermDamage::Partial(it) => Some(it.collect()),
-            };
-            term.reset_damage();
+        let flush_now = Instant::now();
+        if pacer.is_ready(flush_now) {
+            if term_dirty {
+                term_dirty = false;
+                let damage: Option<Vec<LineDamageBounds>> = match term.damage() {
+                    TermDamage::Full => None,
+                    TermDamage::Partial(it) => Some(it.collect()),
+                };
+                term.reset_damage();
 
-            let fb = client.framebuffer();
-            match damage {
-                None => {
-                    for row in 0..area.rows {
-                        render::draw_line(fb, &font, &palette, &term, &area, row, 0, area.cols - 1);
-                    }
-                    dirty.add(0, area.y0, SCREEN_W, area.rows * area.ch);
-                }
-                Some(lines) => {
-                    for b in lines {
-                        if b.line >= area.rows || b.left > b.right {
-                            continue;
+                match damage {
+                    None => {
+                        for row in 0..area.rows {
+                            render::draw_line_diff(
+                                &mut surface,
+                                &font,
+                                &palette,
+                                &term,
+                                &area,
+                                &mut cache,
+                                row,
+                                0,
+                                area.cols - 1,
+                                mono,
+                                cursor_style,
+                                |x, y, w, h| dirty.add(x, y, w, h),
+                            );
                         }
-                        let left = b.left.min(area.cols - 1);
-                        let right = b.right.min(area.cols - 1);
-                        render::draw_line(fb, &font, &palette, &term, &area, b.line, left, right);
-                        let (x, y, _, _) = area.cell_rect(left, b.line);
-                        dirty.add(x, y, (right - left + 1) * area.cw, area.ch);
+                    }
+                    Some(lines) => {
+                        for b in lines {
+                            if b.line >= area.rows || b.left > b.right {
+                                continue;
+                            }
+                            let left = b.left.min(area.cols - 1);
+                            let right = b.right.min(area.cols - 1);
+                            render::draw_line_diff(
+                                &mut surface,
+                                &font,
+                                &palette,
+                                &term,
+                                &area,
+                                &mut cache,
+                                b.line,
+                                left,
+                                right,
+                                mono,
+                                cursor_style,
+                                |x, y, w, h| dirty.add(x, y, w, h),
+                            );
+                        }
                     }
                 }
+                render::sync_cursor(
+                    &mut surface,
+                    &font,
+                    &palette,
+                    &term,
+                    &area,
+                    &mut cache,
+                    mono,
+                    cursor_style,
+                    |x, y, w, h| dirty.add(x, y, w, h),
+                );
             }
-        }
 
-        dirty.flush(&client);
+            if dirty.flush_display(&display) {
+                pacer.on_flushed(flush_now);
+                if is_direct {
+                    last_direct_swap = Some(flush_now);
+                }
+            } else {
+                pacer.on_no_change();
+            }
+        } else if !dirty.is_empty() && !pacer.has_pending() {
+            pacer.mark_immediate();
+        }
     }
 
     eprintln!("paperterm: exiting");
-    client.terminate();
+    display.terminate();
+    Ok(())
+}
+
+fn send_key_to_pty(
+    action: KeyAction,
+    ctrl: bool,
+    alt: bool,
+    term: &mut Term<Listener>,
+    pty: &mut tty::Pty,
+    term_dirty: &mut bool,
+    pacer: &mut FramePacer,
+) -> std::io::Result<()> {
+    let bytes = keys::encode(action, ctrl, alt, *term.mode());
+    write_pty(pty, &bytes)?;
+    if term.grid().display_offset() != 0 {
+        term.scroll_display(Scroll::Bottom);
+        *term_dirty = true;
+        pacer.mark_immediate();
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_input(
+fn handle_pointer_or_vkb(
     ev: qtfb::InputEvent,
-    kbd: &mut osk::Osk,
-    client: &mut qtfb::QtfbClient,
+    kbd: Option<&mut osk::Osk>,
+    display: &Display,
+    surface: &mut Surface,
     term: &mut Term<Listener>,
     pty: &mut tty::Pty,
     font: &font::Psf2Font,
     area: &TermArea,
     dirty: &mut DirtyRegion,
     drag: &mut Option<(i32, i32)>,
-    activity: &mut bool,
+    term_dirty: &mut bool,
+    pacer: &mut FramePacer,
 ) -> std::io::Result<()> {
     match ev.input_type {
-        // AppLoad system virtual keyboard (if the user opens it): press only.
         qtfb::INPUT_VKB_PRESS => {
             if let Some((action, ctrl, alt)) = keys::decode_vkb(ev.x) {
-                let bytes = keys::encode(action, ctrl, alt, *term.mode());
-                write_pty(pty, &bytes)?;
-                if term.grid().display_offset() != 0 {
-                    term.scroll_display(Scroll::Bottom);
-                    *activity = true;
-                }
+                send_key_to_pty(action, ctrl, alt, term, pty, term_dirty, pacer)?;
             }
         }
         qtfb::INPUT_TOUCH_PRESS | qtfb::INPUT_PEN_PRESS => {
-            if ev.y as usize >= kbd.y0 {
-                let osk_events = {
-                    let fb = client.framebuffer();
-                    kbd.press(ev.dev_id, ev.x, ev.y, fb, font)
-                };
-                process_osk_events(osk_events, client, term, pty, dirty, activity)?;
-            } else {
-                *drag = Some((ev.dev_id, ev.y));
+            if let Some(kbd) = kbd {
+                if ev.y as usize >= kbd.y0 {
+                    let osk_events = kbd.press(ev.dev_id, ev.x, ev.y, surface, font);
+                    process_osk_events(
+                        osk_events, display, surface.w, surface.h, term, pty, dirty, term_dirty,
+                        pacer,
+                    )?;
+                    return Ok(());
+                }
             }
+            *drag = Some((ev.dev_id, ev.y));
         }
         qtfb::INPUT_TOUCH_UPDATE => {
             if let Some((id, last_y)) = *drag {
@@ -350,10 +630,10 @@ fn handle_input(
                     let dy = ev.y - last_y;
                     let lines = dy / area.ch as i32;
                     if lines != 0 {
-                        // Drag down => view earlier history (positive Delta).
                         term.scroll_display(Scroll::Delta(lines));
                         *drag = Some((id, last_y + lines * area.ch as i32));
-                        *activity = true;
+                        *term_dirty = true;
+                        pacer.mark_immediate();
                     }
                 }
             }
@@ -362,41 +642,44 @@ fn handle_input(
             if drag.map(|(id, _)| id) == Some(ev.dev_id) {
                 *drag = None;
             }
-            let osk_events = {
-                let fb = client.framebuffer();
-                kbd.release(ev.dev_id, fb, font)
-            };
-            process_osk_events(osk_events, client, term, pty, dirty, activity)?;
+            if let Some(kbd) = kbd {
+                let osk_events = kbd.release(ev.dev_id, surface, font);
+                process_osk_events(
+                    osk_events, display, surface.w, surface.h, term, pty, dirty, term_dirty, pacer,
+                )?;
+            }
         }
         _ => {}
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_osk_events(
     events: Vec<osk::OskEvent>,
-    client: &mut qtfb::QtfbClient,
+    display: &Display,
+    screen_w: usize,
+    screen_h: usize,
     term: &mut Term<Listener>,
     pty: &mut tty::Pty,
     dirty: &mut DirtyRegion,
-    activity: &mut bool,
+    term_dirty: &mut bool,
+    pacer: &mut FramePacer,
 ) -> std::io::Result<()> {
     for oev in events {
         match oev {
             osk::OskEvent::Send(action, ctrl, alt) => {
-                let bytes = keys::encode(action, ctrl, alt, *term.mode());
-                write_pty(pty, &bytes)?;
-                if term.grid().display_offset() != 0 {
-                    term.scroll_display(Scroll::Bottom);
-                    *activity = true;
-                }
+                send_key_to_pty(action, ctrl, alt, term, pty, term_dirty, pacer)?;
             }
             osk::OskEvent::FullRefresh => {
-                let _ = client.request_full_refresh();
+                display.full_refresh(screen_w, screen_h);
             }
             osk::OskEvent::Redraw(rects) => {
                 for (x, y, w, h) in rects {
                     dirty.add(x, y, w, h);
+                }
+                if !dirty.is_empty() {
+                    pacer.mark_immediate();
                 }
             }
         }
@@ -417,4 +700,45 @@ fn write_pty(pty: &mut tty::Pty, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_coalesces_pty_chunks_and_caps_bursts() {
+        let t0 = Instant::now();
+        let mut p = FramePacer::new(t0, Duration::from_millis(4), Duration::from_millis(50));
+
+        p.mark_pty(t0);
+        assert!(!p.is_ready(t0));
+        assert!(!p.is_ready(t0 + Duration::from_millis(3)));
+        assert!(p.is_ready(t0 + Duration::from_millis(4)));
+
+        p.mark_pty(t0 + Duration::from_millis(2));
+        assert!(!p.is_ready(t0 + Duration::from_millis(4)));
+        assert!(p.is_ready(t0 + Duration::from_millis(6)));
+
+        let t_flush = t0 + Duration::from_millis(6);
+        p.on_flushed(t_flush);
+        assert!(!p.has_pending());
+
+        p.mark_pty(t_flush + Duration::from_millis(10));
+        assert!(!p.is_ready(t_flush + Duration::from_millis(40)));
+        assert!(p.is_ready(t_flush + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn pacer_no_change_does_not_throttle_next_real_update() {
+        let t0 = Instant::now();
+        let mut p = FramePacer::new(t0, Duration::from_millis(4), Duration::from_millis(50));
+
+        p.mark_pty(t0);
+        p.on_no_change();
+
+        let t1 = t0 + Duration::from_millis(5);
+        p.mark_immediate();
+        assert!(p.is_ready(t1));
+    }
 }

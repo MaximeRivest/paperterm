@@ -67,4 +67,136 @@ impl Palette {
             }
         }
     }
+
+    /// Resolve a cell's foreground and background strictly to 1-bit monochrome
+    /// (`BLACK = 0x0000` or `WHITE = 0xFFFF`) so no color or intermediate gray
+    /// pixels ever reach the Gallery 3 panel.
+    ///
+    /// Contrast is always preserved: syntax colors on the default background
+    /// render as crisp black on white, while explicit dark/colored backgrounds
+    /// (status bars, visual selections, search highlights) and `INVERSE` cells
+    /// render as crisp white on black.
+    #[inline]
+    pub fn resolve_mono(
+        &self,
+        fg: Color,
+        bg: Color,
+        inverse: bool,
+        overrides: &Colors,
+    ) -> (u16, u16) {
+        const BLACK: u16 = 0x0000;
+        const WHITE: u16 = 0xFFFF;
+
+        let mut invert_bg = if matches!(bg, Color::Named(NamedColor::Background)) {
+            false
+        } else {
+            let fg_luma = luma(self.resolve(fg, overrides));
+            let bg_luma = luma(self.resolve(bg, overrides));
+            bg_luma < 210 || bg_luma < fg_luma
+        };
+
+        if inverse {
+            invert_bg = !invert_bg;
+        }
+
+        if invert_bg {
+            (WHITE, BLACK)
+        } else {
+            (BLACK, WHITE)
+        }
+    }
+}
+
+/// Approximate perceived luminance (0..=255) using integer BT.601 weights.
+#[inline]
+fn luma(c: Rgb) -> u16 {
+    (77 * c.r as u16 + 150 * c.g as u16 + 29 * c.b as u16) >> 8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mono_preserves_contrast_for_editor_highlights() {
+        let pal = Palette::new();
+        let overrides = Colors::default();
+        const BLACK: u16 = 0x0000;
+        const WHITE: u16 = 0xFFFF;
+
+        // Default text: black on white.
+        assert_eq!(
+            pal.resolve_mono(
+                Color::Named(NamedColor::Foreground),
+                Color::Named(NamedColor::Background),
+                false,
+                &overrides
+            ),
+            (BLACK, WHITE)
+        );
+
+        // Bright syntax color on default bg: still crisp black on white (never invisible).
+        assert_eq!(
+            pal.resolve_mono(
+                Color::Named(NamedColor::BrightYellow),
+                Color::Named(NamedColor::Background),
+                false,
+                &overrides
+            ),
+            (BLACK, WHITE)
+        );
+        assert_eq!(
+            pal.resolve_mono(
+                Color::Named(NamedColor::BrightWhite),
+                Color::Named(NamedColor::Background),
+                false,
+                &overrides
+            ),
+            (BLACK, WHITE)
+        );
+
+        // INVERSE status bar / visual selection: white on black.
+        assert_eq!(
+            pal.resolve_mono(
+                Color::Named(NamedColor::Foreground),
+                Color::Named(NamedColor::Background),
+                true,
+                &overrides
+            ),
+            (WHITE, BLACK)
+        );
+
+        // Explicit colored bg (e.g. vim yellow search highlight with black text): white on black.
+        assert_eq!(
+            pal.resolve_mono(
+                Color::Named(NamedColor::Black),
+                Color::Named(NamedColor::Yellow),
+                false,
+                &overrides
+            ),
+            (WHITE, BLACK)
+        );
+
+        // Explicit dark theme (white on black): white on black.
+        assert_eq!(
+            pal.resolve_mono(
+                Color::Named(NamedColor::White),
+                Color::Named(NamedColor::Black),
+                false,
+                &overrides
+            ),
+            (WHITE, BLACK)
+        );
+
+        // Explicit near-white bg (e.g. Solarized Light): black on white.
+        assert_eq!(
+            pal.resolve_mono(
+                Color::Spec(Rgb { r: 88, g: 110, b: 117 }),
+                Color::Spec(Rgb { r: 253, g: 246, b: 227 }),
+                false,
+                &overrides
+            ),
+            (BLACK, WHITE)
+        );
+    }
 }
