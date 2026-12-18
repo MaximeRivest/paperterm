@@ -1,8 +1,8 @@
 {
   "id": "paperterm",
   "name": "PaperTerm",
-  "version": "0.1.0",
-  "description": "A real terminal for your tablet, with an on-screen keyboard and fast partial e-ink updates.",
+  "version": "0.2.0",
+  "description": "Fast monochrome terminal running inside xochitl via qtfb.",
   "application": "paperterm",
   "qtfb": true,
   "supportsVirtualKeyboard": true,

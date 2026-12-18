@@ -50,9 +50,18 @@ cargo build --release --target aarch64-unknown-linux-gnu
 ./make-bundle.sh
 ```
 
-The device uses glibc 2.39. The staged app is written to `dist/paperterm/` and
-can be installed locally with `remagic install ./dist/paperterm` (or copied
-directly to `/home/root/xovi/exthome/appload/paperterm/` when using Vellum).
+The device uses glibc 2.39. `./make-bundle.sh` always stages **both** AppLoad
+bundles side by side so you can choose at launch time:
+
+- `dist/paperterm/` — **PaperTerm** (runs inside `xochitl` via `qtfb`)
+- `dist/paperterm-fastest/` — **PaperTerm (fastest)** (stops `xochitl`, direct `libqsgepaper` mode 2 + raw `evdev`)
+
+Copy both to your tablet (when using Vellum/AppLoad):
+
+```sh
+scp -r dist/paperterm dist/paperterm-fastest root@10.11.99.1:/home/root/xovi/exthome/appload/
+ssh root@10.11.99.1 'systemctl restart xochitl'
+```
 
 ## Fast Monochrome & Direct Takeover Mode
 
@@ -61,16 +70,10 @@ with disjoint dirty-rectangle updates, shadow cell diffing, PTY burst coalescing
 and non-flashing OSK taps for responsive terminal editors (`vim`, `neovim`, `nano`).
 
 For maximum responsiveness (bypassing `xochitl` / `qtfb` compositing completely),
-PaperTerm also includes a zero-SDK direct `libqsgepaper.so` / `quill` takeover
-backend with per-update hardware waveform control and raw `evdev` input (Type
-Folio / USB keyboards, touch, pen, and power button):
+launch **PaperTerm (fastest)** from AppLoad—or run its takeover script over SSH:
 
 ```sh
-# Test takeover mode directly over SSH (stops xochitl, always restores it on exit):
-/home/root/xovi/exthome/appload/paperterm/paperterm-takeover.sh
-
-# Or build an AppLoad bundle that launches takeover mode directly:
-./make-bundle.sh --takeover
+/home/root/xovi/exthome/appload/paperterm-fastest/paperterm-takeover.sh
 ```
 
 Exit takeover mode via `exit` / `Ctrl+D`, `Ctrl+Shift+Q`, **5-finger tap**, or
@@ -80,7 +83,7 @@ or the OSK `rfsh` key.
 ### Environment Knobs
 
 Optional overrides can be set in `external.manifest.json` or (in takeover mode)
-`/home/root/xovi/exthome/appload/paperterm/paperterm.env`:
+`/home/root/xovi/exthome/appload/paperterm-fastest/paperterm.env`:
 
 - `PAPERTERM_COLOR=0|1` (default `0`, strict 1-bit B&W)
 - `PAPERTERM_CURSOR=block|underline|bar` (default `block`)
